@@ -344,9 +344,14 @@ residual_sigma_t = torch.tensor(residual_sigma, dtype=torch.float)
 
 def add_residual_zscore_feature(dataset, mu_t, sigma_t):
     """Appends a 6th feature: per-bus z-score of the residual relative to
-    that bus's own normal-condition baseline (mu_t/sigma_t, train-set-only)."""
+    that bus's own normal-condition baseline (mu_t/sigma_t, train-set-only).
+    Clipped to +/-10 to prevent numerical blowup at buses where sigma is
+    very small (e.g. near-perfectly-consistent residuals under Normal
+    conditions) -- an unclipped z-score there can explode into the
+    thousands from tiny floating-point noise, destabilizing training."""
     for data in dataset:
         z = (data.x[:, RESIDUAL_COL] - mu_t) / sigma_t
+        z = torch.clamp(z, -10.0, 10.0)
         data.x = torch.cat([data.x, z.unsqueeze(1)], dim=1)
     return dataset
 
