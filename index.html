@@ -3,6 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="description" content="Replays real outputs of the exported IEEE 14-bus FDI detector on fresh test data.">
 <title>Real FDI Detector Demo</title>
 <style>
 :root {
@@ -58,7 +59,9 @@ button {
   cursor: pointer;
   font-weight: 700;
 }
-button:hover, button.active {
+button:disabled { opacity: .45; cursor: not-allowed; }
+button:disabled:hover { background: white; color: var(--navy); }
+button:hover:not(:disabled), button.active {
   background: var(--navy);
   color: white;
 }
@@ -110,7 +113,7 @@ small { color: var(--muted); line-height: 1.5; display: block; margin-top: 12px;
 <body>
 <header>
   <h1>FDIA Detection Demo — Real Exported GCN</h1>
-  <p>Fresh seed 777 data, saved training normalization, no retraining</p>
+  <p>Replays saved outputs of the exported model on fresh seed-777 data (no live inference)</p>
 </header>
 
 <main>
@@ -120,16 +123,15 @@ small { color: var(--muted); line-height: 1.5; display: block; margin-top: 12px;
       <button data-mode="correct_normal">Normal — Correct</button>
       <button class="active" data-mode="detected_attack">Attack — Detected</button>
       <button data-mode="missed_attack">Attack — Missed</button>
-      <button data-mode="false_alarm">Normal — False Alarm</button>
       <button id="newSample">New Example ↻</button>
     </div>
 
     <svg id="grid" viewBox="0 0 900 620"></svg>
 
     <div class="legend">
-      <span><i class="dot" style="background:#27864b"></i> Low residual</span>
-      <span><i class="dot" style="background:#f2a900"></i> Elevated residual</span>
-      <span><i class="dot" style="background:#c0392b"></i> High residual</span>
+      <span><i class="dot" style="background:#27864b"></i> Low residual (&lt; 0.05 MW+MVAr)</span>
+      <span><i class="dot" style="background:#f2a900"></i> Elevated (&lt; 0.5)</span>
+      <span><i class="dot" style="background:#c0392b"></i> High (&ge; 0.5)</span>
     </div>
   </section>
 
@@ -146,7 +148,7 @@ small { color: var(--muted); line-height: 1.5; display: block; margin-top: 12px;
           <tr>
             <th>Bus</th>
             <th>Raw residual</th>
-            <th>Relative level</th>
+            <th>Level</th>
           </tr>
         </thead>
         <tbody id="busRows"></tbody>
@@ -158,7 +160,6 @@ small { color: var(--muted); line-height: 1.5; display: block; margin-top: 12px;
 </main>
 
 <script>
-const API = "http://127.0.0.1:8000";
 let currentMode = "detected_attack";
 let currentResult = null;
 
@@ -169,19 +170,18 @@ const positions = {
   13:[230,340], 14:[370,40]
 };
 
-function residualColor(value, maxResidual) {
-  const ratio = maxResidual > 0 ? value / maxResidual : 0;
-  if (ratio < 0.25) return "#27864b";
-  if (ratio < 0.60) return "#f2a900";
+// Fixed scale, in MW + MVAr of mismatch, so a clean sample stays green
+// instead of the largest tiny residual being stretched to red.
+const LOW = 0.05, HIGH = 0.5;
+function residualColor(value) {
+  if (value < LOW) return "#27864b";
+  if (value < HIGH) return "#f2a900";
   return "#c0392b";
 }
 
 function drawGrid(result) {
   const svg = document.getElementById("grid");
   svg.innerHTML = "";
-
-  const residuals = result.buses.map(b => Math.abs(b.residual));
-  const maxResidual = Math.max(...residuals, 0.000001);
 
   result.edges.forEach(([a,b]) => {
     const [x1,y1] = positions[a];
@@ -203,7 +203,7 @@ function drawGrid(result) {
     circle.setAttribute("cx", x);
     circle.setAttribute("cy", y);
     circle.setAttribute("r", 24);
-    circle.setAttribute("fill", residualColor(value, maxResidual));
+    circle.setAttribute("fill", residualColor(value));
     circle.setAttribute("stroke", "white");
     circle.setAttribute("stroke-width", "3");
     svg.appendChild(circle);
@@ -268,14 +268,9 @@ function updateTable(result) {
   const tbody = document.getElementById("busRows");
   tbody.innerHTML = "";
 
-  const maxResidual = Math.max(
-    ...result.buses.map(bus => Math.abs(bus.residual)),
-    0.000001
-  );
-
   result.buses.forEach(bus => {
-    const ratio = Math.abs(bus.residual) / maxResidual;
-    const level = ratio < .25 ? "Low" : ratio < .60 ? "Elevated" : "High";
+    const v = Math.abs(bus.residual);
+    const level = v < LOW ? "Low" : v < HIGH ? "Elevated" : "High";
 
     const row = document.createElement("tr");
     row.innerHTML = `
@@ -291,22 +286,40 @@ function updateTable(result) {
     `Available cache counts: ${JSON.stringify(result.available_examples)}.`;
 }
 
+let SAMPLES = null;
+let lastIndex = -1;
+
 async function loadSample() {
   const status = document.getElementById("status");
   status.className = "status neutral";
-  status.textContent = "Running the exported model...";
+  status.textContent = "Loading example...";
 
   try {
-    const response = await fetch(
-      `${API}/demo/sample?mode=${encodeURIComponent(currentMode)}`
-    );
-
-    if (!response.ok) {
-      const error = await response.json();
-      throw new Error(error.detail || "Unable to load sample");
+    if (!SAMPLES) {
+      const response = await fetch("samples.json");
+      if (!response.ok) throw new Error("samples.json not found next to this page.");
+      SAMPLES = await response.json();
+      document.querySelectorAll("[data-mode]").forEach(btn => {
+        const none = !(SAMPLES.samples[btn.dataset.mode] || []).length;
+        btn.disabled = none;
+        if (none) btn.title = `Never occurred in ${SAMPLES.total_scanned || "the"} fresh samples`;
+      });
     }
 
-    currentResult = await response.json();
+    const pool = SAMPLES.samples[currentMode] || [];
+    if (!pool.length) {
+      throw new Error(`No '${currentMode}' example in the saved set. The model never produced one on the fresh data.`);
+    }
+
+    let index = Math.floor(Math.random() * pool.length);
+    if (pool.length > 1 && index === lastIndex) index = (index + 1) % pool.length;
+    lastIndex = index;
+
+    currentResult = {
+      ...pool[index],
+      mode: currentMode,
+      available_examples: SAMPLES.available_examples
+    };
     drawGrid(currentResult);
     updateStatus(currentResult);
     updateProbabilities(currentResult);
