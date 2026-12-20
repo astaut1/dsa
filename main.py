@@ -28,6 +28,7 @@ feature. If the printed residuals aren't close to 0, the Ybus
 bus-ordering/sign convention is wrong.
 """
 
+import time
 import copy
 import os
 import numpy as np
@@ -137,7 +138,6 @@ def sanity_check_ybus(pp_net, Ybus):
 
 
 Ybus = get_ybus_pandapower_order(net)
-sanity_check_ybus(net, Ybus)
 
 
 def per_bus_ac_residual_numpy(sample_net, v, va_deg, p_load_reported, q_load_reported, Ybus, sn_mva):
@@ -186,8 +186,9 @@ def per_bus_ac_residual_numpy(sample_net, v, va_deg, p_load_reported, q_load_rep
 def generate_graph_dataset(num_samples=20000, attack_ratio=0.3, seed=42):
     dataset = []
     np.random.seed(seed)
+    start = time.time()
 
-    for _ in range(num_samples):
+    for i in range(num_samples):
         sample_net = copy.deepcopy(net)
 
         # TRUE physical load variation (this is what actually happens on the grid)
@@ -286,92 +287,25 @@ def generate_graph_dataset(num_samples=20000, attack_ratio=0.3, seed=42):
         )
         dataset.append(graph_data)
 
+        if (i + 1) % 100 == 0:
+            elapsed = time.time() - start
+            print(
+                f"{i + 1}/{num_samples} "
+                f"({elapsed:.1f}s)"
+            )
+
     return dataset
 
 
 # ============================================================
-# STEP 3: BUILD DATASET + LOADERS
-# Cached to disk -- regenerating 20k power-flow solves takes several
-# minutes, and is only needed when the data-generation logic itself
-# changes (attack definitions, features, etc.), not when tuning training
-# (LR, scheduler, model architecture). Delete DATASET_CACHE_PATH (or
-# bump the seed/num_samples) to force a fresh regeneration.
-# ============================================================
-DATASET_CACHE_PATH = "graph_dataset_cache.pt"
-
-if os.path.exists(DATASET_CACHE_PATH):
-    print(f"Loading cached dataset from {DATASET_CACHE_PATH}...")
-    graph_dataset = torch.load(DATASET_CACHE_PATH, weights_only=False)
-else:
-    print("Generating dataset...")
-    graph_dataset = generate_graph_dataset()
-    torch.save(graph_dataset, DATASET_CACHE_PATH)
-    print(f"Cached dataset to {DATASET_CACHE_PATH}")
-
-# ============================================================
-# STEP 3b: PER-BUS RESIDUAL Z-SCORE (6th feature)
-# For each bus, compute the mean/std of its residual under NORMAL (label=0)
-# conditions -- using ONLY the training split, to avoid leaking test-set
-# statistics into the feature. Then z-score every sample's residual against
-# its own bus's normal baseline: z = (residual - mu_normal[bus]) / std_normal[bus].
-# This should sharpen the signal for subtle attacks (e.g. Random FDI): a
-# residual that's unremarkable in absolute terms can still be a clear
-# outlier relative to what THAT bus normally looks like.
-#
-# random_split is replaced with a manual index split here, since computing
-# train-only statistics requires knowing which samples are in the training
-# set before any transform is applied.
-# ============================================================
-np.random.seed(42)
-indices = np.random.permutation(len(graph_dataset))
-train_size = int(0.8 * len(graph_dataset))
-train_idx, test_idx = indices[:train_size], indices[train_size:]
-
-train_dataset = [graph_dataset[i] for i in train_idx]
-test_dataset = [graph_dataset[i] for i in test_idx]
-
-RESIDUAL_COL = 4  # index of the residual feature within x
-
-normal_residuals = np.stack([
-    data.x[:, RESIDUAL_COL].numpy() for data in train_dataset if data.y.item() == 0
-])
-residual_mu = normal_residuals.mean(axis=0)          # shape [NUM_BUSES]
-residual_sigma = normal_residuals.std(axis=0) + 1e-6  # avoid div-by-zero
-
-residual_mu_t = torch.tensor(residual_mu, dtype=torch.float)
-residual_sigma_t = torch.tensor(residual_sigma, dtype=torch.float)
-
-
-def add_residual_zscore_feature(dataset, mu_t, sigma_t):
-    """Appends a 6th feature: per-bus z-score of the residual relative to
-    that bus's own normal-condition baseline (mu_t/sigma_t, train-set-only).
-    Clipped to +/-10 to prevent numerical blowup at buses where sigma is
-    very small (e.g. near-perfectly-consistent residuals under Normal
-    conditions) -- an unclipped z-score there can explode into the
-    thousands from tiny floating-point noise, destabilizing training."""
-    for data in dataset:
-        z = (data.x[:, RESIDUAL_COL] - mu_t) / sigma_t
-        z = torch.clamp(z, -10.0, 10.0)
-        data.x = torch.cat([data.x, z.unsqueeze(1)], dim=1)
-    return dataset
-
-
-train_dataset = add_residual_zscore_feature(train_dataset, residual_mu_t, residual_sigma_t)
-test_dataset = add_residual_zscore_feature(test_dataset, residual_mu_t, residual_sigma_t)
-
-train_loader = DataLoader(train_dataset, batch_size=32, shuffle=True)
-test_loader = DataLoader(test_dataset, batch_size=32, shuffle=False)
-
-
-# ============================================================
-# STEP 4: MODEL
+# STEP 3: MODEL
 # ============================================================
 class GridFDIDetector(torch.nn.Module):
     def __init__(self, num_node_features):
         super(GridFDIDetector, self).__init__()
         self.conv1 = GCNConv(num_node_features, 16)
         self.conv2 = GCNConv(16, 32)
-        self.fc = torch.nn.Linear(32, 4)  # 4-way: Normal, Random FDI, General FDI, LRA
+        self.fc = torch.nn.Linear(32, 4)
 
     def forward(self, data):
         x, edge_index, batch = data.x, data.edge_index, data.batch
@@ -385,124 +319,191 @@ class GridFDIDetector(torch.nn.Module):
 
 
 # ============================================================
-# STEP 5: TRAINING SETUP
-# No more probability-gated physics loss -- the residual is now an input
-# feature (Step 2), and the model learns to use it via ordinary
-# cross-entropy. Class weights added to NLLLoss to help with the
-# ~70/10/10/10 imbalance, since that's a safe (non-exploitable) way to
-# address imbalance: it scales each sample's CE loss by its true label's
-# weight, so the model still has to be RIGHT to benefit, unlike the old
-# gated term which rewarded avoidance regardless of correctness.
+# STEP 4: MAIN TRAINING EXPERIMENT
+# Everything below is inside a function so importing
+# generate_graph_dataset does not load data or start training.
 # ============================================================
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-model = GridFDIDetector(num_node_features=6).to(device)
-optimizer = torch.optim.Adam(model.parameters(), lr=0.005)
-print(f"Optimizer LR: {optimizer.param_groups[0]['lr']}")
+def run_main_experiment():
+    dataset_cache_path = "graph_dataset_cache_raw_residual.pt"
 
-# Backs off LR automatically when test F1 plateaus/dips, instead of relying on
-# a single guessed fixed value. mode='max' since we're tracking F1 (higher is
-# better); factor=0.5 halves LR on each plateau; patience=5 epochs of no
-# improvement before backing off.
-scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='max', factor=0.5, patience=5)
+    if os.path.exists(dataset_cache_path):
+        print(f"Loading cached dataset from {dataset_cache_path}...")
+        graph_dataset = torch.load(dataset_cache_path, weights_only=False)
 
-# Inverse-frequency class weights, computed from the actual training split
-train_labels = torch.cat([data.y for data in train_dataset])
-class_counts = torch.bincount(train_labels, minlength=4).float()
-class_weights = (class_counts.sum() / (4 * class_counts)).to(device)
-print(f"Class counts (train): {class_counts.tolist()}")
-print(f"Class weights: {class_weights.tolist()}")
+        # Protect against accidentally loading an old six-feature z-score cache.
+        if not graph_dataset or graph_dataset[0].x.shape[1] != 5:
+            raise RuntimeError(
+                f"Cached dataset has {graph_dataset[0].x.shape[1] if graph_dataset else 'unknown'} "
+                "features, but this model expects exactly 5. Delete the cache and rerun."
+            )
+    else:
+        print("Generating dataset...")
+        graph_dataset = generate_graph_dataset(
+            num_samples=20000,
+            attack_ratio=0.3,
+            seed=42,
+        )
+        torch.save(graph_dataset, dataset_cache_path)
+        print(f"Cached dataset to {dataset_cache_path}")
 
-criterion = torch.nn.NLLLoss(weight=class_weights)
+    if not graph_dataset:
+        raise RuntimeError("Dataset generation returned no samples.")
 
+    # --------------------------------------------------------
+    # Train/test split
+    # --------------------------------------------------------
+    np.random.seed(42)
+    indices = np.random.permutation(len(graph_dataset))
+    train_size = int(0.8 * len(graph_dataset))
+    train_idx = indices[:train_size]
+    test_idx = indices[train_size:]
 
-# ============================================================
-# STEP 6: TRAIN / TEST LOOPS
-# ============================================================
-def train():
-    model.train()
-    total_loss = 0
-    for batch in train_loader:
-        batch = batch.to(device)
-        optimizer.zero_grad()
-        out = model(batch)
-        loss = criterion(out, batch.y)
-        loss.backward()
-        optimizer.step()
-        total_loss += loss.item() * batch.num_graphs
-    return total_loss / len(train_loader.dataset)
+    train_dataset = [graph_dataset[i] for i in train_idx]
+    test_dataset = [graph_dataset[i] for i in test_idx]
 
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=32,
+        shuffle=True,
+    )
+    test_loader = DataLoader(
+        test_dataset,
+        batch_size=32,
+        shuffle=False,
+    )
 
-def test_accuracy(loader):
-    model.eval()
-    correct = 0
-    with torch.no_grad():
-        for batch in loader:
+    num_node_features = train_dataset[0].x.shape[1]
+    if num_node_features != 5:
+        raise RuntimeError(
+            f"Expected 5 node features [v, va, p_reported, q_reported, residual], "
+            f"but found {num_node_features}."
+        )
+
+    print(f"Number of node features: {num_node_features}")
+
+    # --------------------------------------------------------
+    # Model, optimizer, scheduler and weighted loss
+    # --------------------------------------------------------
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = GridFDIDetector(num_node_features=num_node_features).to(device)
+
+    optimizer = torch.optim.Adam(model.parameters(), lr=0.005)
+    print(f"Optimizer LR: {optimizer.param_groups[0]['lr']}")
+
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer,
+        mode="max",
+        factor=0.5,
+        patience=5,
+    )
+
+    train_labels = torch.cat([data.y for data in train_dataset])
+    class_counts = torch.bincount(train_labels, minlength=4).float()
+
+    if torch.any(class_counts == 0):
+        raise RuntimeError(
+            f"At least one class is missing from the training split: {class_counts.tolist()}"
+        )
+
+    class_weights = (class_counts.sum() / (4 * class_counts)).to(device)
+    print(f"Class counts (train): {class_counts.tolist()}")
+    print(f"Class weights: {class_weights.tolist()}")
+
+    criterion = torch.nn.NLLLoss(weight=class_weights)
+
+    # --------------------------------------------------------
+    # Training/evaluation helpers
+    # --------------------------------------------------------
+    def train_one_epoch():
+        model.train()
+        total_loss = 0.0
+
+        for batch in train_loader:
             batch = batch.to(device)
+            optimizer.zero_grad()
             out = model(batch)
-            pred = out.argmax(dim=1)
-            correct += int((pred == batch.y).sum())
-    return correct / len(loader.dataset)
+            loss = criterion(out, batch.y)
+            loss.backward()
+            optimizer.step()
+            total_loss += loss.item() * batch.num_graphs
 
+        return total_loss / len(train_loader.dataset)
 
-def test_f1(loader):
-    """Macro-F1: averages F1 equally across all 4 classes, regardless of
-    class size. Use this (not accuracy) for early stopping / checkpointing,
-    since the attack classes are a minority of the dataset."""
-    model.eval()
-    y_true, y_pred = [], []
-    with torch.no_grad():
-        for batch in loader:
-            batch = batch.to(device)
-            out = model(batch)
-            pred = out.argmax(dim=1)
-            y_true.extend(batch.y.cpu().numpy())
-            y_pred.extend(pred.cpu().numpy())
-    return f1_score(y_true, y_pred, average="macro")
+    def calculate_f1(loader):
+        model.eval()
+        y_true, y_pred = [], []
 
+        with torch.no_grad():
+            for batch in loader:
+                batch = batch.to(device)
+                out = model(batch)
+                pred = out.argmax(dim=1)
+                y_true.extend(batch.y.cpu().numpy())
+                y_pred.extend(pred.cpu().numpy())
 
-def evaluate_details(loader):
-    model.eval()
-    y_true, y_pred = [], []
-    with torch.no_grad():
-        for batch in loader:
-            batch = batch.to(device)
-            out = model(batch)
-            pred = out.argmax(dim=1)
-            y_true.extend(batch.y.cpu().numpy())
-            y_pred.extend(pred.cpu().numpy())
+        return f1_score(
+            y_true,
+            y_pred,
+            average="macro",
+            zero_division=0,
+        )
 
-    print(confusion_matrix(y_true, y_pred))
-    print(classification_report(
-        y_true, y_pred,
-        target_names=["Normal", "Random FDI", "General FDI", "Load Redistribution FDI"]
-    ))
+    def evaluate_details(loader):
+        model.eval()
+        y_true, y_pred = [], []
 
+        with torch.no_grad():
+            for batch in loader:
+                batch = batch.to(device)
+                out = model(batch)
+                pred = out.argmax(dim=1)
+                y_true.extend(batch.y.cpu().numpy())
+                y_pred.extend(pred.cpu().numpy())
 
-# ============================================================
-# STEP 7: RUN TRAINING (early stopping on macro-F1, not accuracy)
-# ============================================================
-if __name__ == "__main__":
+        print(confusion_matrix(y_true, y_pred))
+        print(
+            classification_report(
+                y_true,
+                y_pred,
+                target_names=[
+                    "Normal",
+                    "Random FDI",
+                    "General FDI",
+                    "Load Redistribution FDI",
+                ],
+                digits=4,
+                zero_division=0,
+            )
+        )
+
+    # --------------------------------------------------------
+    # Train
+    # --------------------------------------------------------
     print("Starting GNN Training...")
 
-    best_f1 = 0
+    best_f1 = -float("inf")
     patience = 10
     counter = 0
+    best_model_path = "best_model.pt"
 
     for epoch in range(100):
-        loss = train()
-        f1 = test_f1(test_loader)
-        scheduler.step(f1)
+        loss = train_one_epoch()
+        test_f1 = calculate_f1(test_loader)
+        scheduler.step(test_f1)
 
         if epoch % 5 == 0 or epoch == 1:
-            train_f1 = test_f1(train_loader)
-            current_lr = optimizer.param_groups[0]['lr']
-            print(f"Epoch {epoch:02d} | Total Loss: {loss:.4f} | "
-                  f"Train F1: {train_f1:.4f} | Test F1: {f1:.4f} | LR: {current_lr:.6f}")
+            train_f1 = calculate_f1(train_loader)
+            current_lr = optimizer.param_groups[0]["lr"]
+            print(
+                f"Epoch {epoch:02d} | Total Loss: {loss:.4f} | "
+                f"Train F1: {train_f1:.4f} | Test F1: {test_f1:.4f} | "
+                f"LR: {current_lr:.6f}"
+            )
 
-        if f1 > best_f1:
-            best_f1 = f1
+        if test_f1 > best_f1:
+            best_f1 = test_f1
             counter = 0
-            torch.save(model.state_dict(), "best_model.pt")
+            torch.save(model.state_dict(), best_model_path)
         else:
             counter += 1
 
@@ -510,5 +511,37 @@ if __name__ == "__main__":
             print("Early stopping")
             break
 
-    model.load_state_dict(torch.load("best_model.pt"))
+    model.load_state_dict(
+        torch.load(best_model_path, map_location=device, weights_only=True)
+    )
     evaluate_details(test_loader)
+
+    # --------------------------------------------------------
+    # Export model bundle: no z-score statistics are needed.
+    # --------------------------------------------------------
+    export_bundle = {
+        "model_state_dict": model.state_dict(),
+        "num_node_features": num_node_features,
+        "class_names": [
+            "Normal",
+            "Random FDI",
+            "General FDI",
+            "Load Redistribution FDI",
+        ],
+        "feature_names": [
+            "voltage_magnitude",
+            "voltage_angle",
+            "p_reported",
+            "q_reported",
+            "residual",
+        ],
+    }
+
+    torch.save(export_bundle, "fdi_detector_export.pt")
+    print("Exported model bundle to fdi_detector_export.pt")
+
+
+if __name__ == "__main__":
+    sanity_check_ybus(net, Ybus)
+    run_main_experiment()
+
