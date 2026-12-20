@@ -2,6 +2,8 @@
 
 A graph neural network that detects false data injection attacks (FDIAs) on the IEEE 14-bus power system. Each bus gets a physics-derived feature, the AC power-flow residual, computed from the bus admittance matrix. The project also tests how much of the detector's performance comes from that feature rather than from the network.
 
+Demo at:https://astaut1.github.io/fdia-detector/
+
 ## Summary of findings
 
 | Finding | Result |
