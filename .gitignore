@@ -11,3 +11,5 @@ residual_ablation.py
 paper.py
 newdataset.py
 heldout.py
+tester.py
+electric_only.py
