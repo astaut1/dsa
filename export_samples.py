@@ -49,7 +49,7 @@ out = {
     "fresh_seed": b.FRESH_SEED,
     "use_zscore": b.USE_ZSCORE,
 }
-with open("samples.json", "w") as f:
+with open("docs/samples.json", "w") as f:
     json.dump(out, f)
 
 print("Outcome counts in the scanned pool:", {k: len(v) for k, v in pool.items()})

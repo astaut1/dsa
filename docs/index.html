@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="description" content="Replays real outputs of the exported IEEE 14-bus FDI detector on fresh test data.">
+<title>Real FDI Detector Demo</title>
+<style>
+:root {
+  --navy: #0b1f3a;
+  --steel: #4a6fa5;
+  --ice: #cadcfc;
+  --amber: #f2a900;
+  --light: #f4f6f9;
+  --green: #27864b;
+  --red: #c0392b;
+  --muted: #66758d;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--light);
+  color: var(--navy);
+  font-family: Arial, sans-serif;
+}
+header {
+  background: var(--navy);
+  color: white;
+  padding: 22px 30px;
+}
+header h1 { margin: 0 0 5px; font-size: 25px; }
+header p { margin: 0; color: var(--ice); }
+main {
+  max-width: 1400px;
+  margin: auto;
+  padding: 20px;
+  display: grid;
+  grid-template-columns: 1.4fr 1fr;
+  gap: 20px;
+}
+.card {
+  background: white;
+  border-radius: 12px;
+  padding: 18px;
+  box-shadow: 0 2px 10px rgba(11,31,58,.08);
+}
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+button {
+  border: 1px solid var(--steel);
+  background: white;
+  color: var(--navy);
+  padding: 9px 13px;
+  border-radius: 7px;
+  cursor: pointer;
+  font-weight: 700;
+}
+button:disabled { opacity: .45; cursor: not-allowed; }
+button:disabled:hover { background: white; color: var(--navy); }
+button:hover:not(:disabled), button.active {
+  background: var(--navy);
+  color: white;
+}
+#grid { width: 100%; min-height: 560px; }
+.edge { stroke: #c7d1df; stroke-width: 2; }
+.node-label {
+  fill: white;
+  font-weight: bold;
+  text-anchor: middle;
+  dominant-baseline: central;
+}
+.status {
+  padding: 14px;
+  border-radius: 9px;
+  margin-bottom: 15px;
+  font-weight: 800;
+  line-height: 1.5;
+}
+.status.success { color: var(--green); background: #e9f7ee; border: 1px solid var(--green); }
+.status.failure { color: var(--red); background: #fbeaea; border: 1px solid var(--red); }
+.status.neutral { color: var(--navy); background: #edf2f8; border: 1px solid var(--steel); }
+.prob-row {
+  display: grid;
+  grid-template-columns: 145px 1fr 55px;
+  gap: 8px;
+  align-items: center;
+  margin: 9px 0;
+  font-size: 13px;
+}
+.bar-bg {
+  height: 17px;
+  background: #e8edf4;
+  border-radius: 8px;
+  overflow: hidden;
+}
+.bar { height: 100%; background: var(--steel); transition: width .35s; }
+table { width: 100%; border-collapse: collapse; font-size: 12px; }
+th { background: var(--navy); color: white; padding: 7px; }
+td { border-bottom: 1px solid #e8edf4; padding: 6px; text-align: center; }
+.scroll { max-height: 250px; overflow-y: auto; }
+.legend { display: flex; gap: 15px; font-size: 12px; color: var(--muted); }
+.dot { display: inline-block; width: 12px; height: 12px; border-radius: 50%; }
+small { color: var(--muted); line-height: 1.5; display: block; margin-top: 12px; }
+@media (max-width: 900px) {
+  main { grid-template-columns: 1fr; }
+}
+</style>
+</head>
+<body>
+<header>
+  <h1>FDIA Detection Demo — Real Exported GCN</h1>
+  <p>Replays saved outputs of the exported model on fresh seed-777 data (no live inference)</p>
+</header>
+
+<main>
+  <section class="card">
+    <h2>IEEE 14-Bus Residual Map</h2>
+    <div class="controls">
+      <button data-mode="correct_normal">Normal — Correct</button>
+      <button class="active" data-mode="detected_attack">Attack — Detected</button>
+      <button data-mode="missed_attack">Attack — Missed</button>
+      <button id="newSample">New Example ↻</button>
+    </div>
+
+    <svg id="grid" viewBox="0 0 900 620"></svg>
+
+    <div class="legend">
+      <span><i class="dot" style="background:#27864b"></i> Low residual (&lt; 0.05 MW+MVAr)</span>
+      <span><i class="dot" style="background:#f2a900"></i> Elevated (&lt; 0.5)</span>
+      <span><i class="dot" style="background:#c0392b"></i> High (&ge; 0.5)</span>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Model Decision</h2>
+    <div id="status" class="status neutral">Loading model result...</div>
+
+    <div id="probabilities"></div>
+
+    <h2>Per-Bus Input</h2>
+    <div class="scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>Bus</th>
+            <th>Raw residual</th>
+            <th>Level</th>
+          </tr>
+        </thead>
+        <tbody id="busRows"></tbody>
+      </table>
+    </div>
+
+    <small id="details"></small>
+  </section>
+</main>
+
+<script>
+let currentMode = "detected_attack";
+let currentResult = null;
+
+const positions = {
+  1:[140,480], 2:[340,480], 3:[650,480], 4:[480,380],
+  5:[280,380], 6:[280,250], 7:[480,300], 8:[660,260],
+  9:[480,190], 10:[370,110], 11:[190,160], 12:[130,260],
+  13:[230,340], 14:[370,40]
+};
+
+// Fixed scale, in MW + MVAr of mismatch, so a clean sample stays green
+// instead of the largest tiny residual being stretched to red.
+const LOW = 0.05, HIGH = 0.5;
+function residualColor(value) {
+  if (value < LOW) return "#27864b";
+  if (value < HIGH) return "#f2a900";
+  return "#c0392b";
+}
+
+function drawGrid(result) {
+  const svg = document.getElementById("grid");
+  svg.innerHTML = "";
+
+  result.edges.forEach(([a,b]) => {
+    const [x1,y1] = positions[a];
+    const [x2,y2] = positions[b];
+    const line = document.createElementNS("http://www.w3.org/2000/svg", "line");
+    line.setAttribute("x1", x1);
+    line.setAttribute("y1", y1);
+    line.setAttribute("x2", x2);
+    line.setAttribute("y2", y2);
+    line.setAttribute("class", "edge");
+    svg.appendChild(line);
+  });
+
+  result.buses.forEach(bus => {
+    const [x,y] = positions[bus.bus];
+    const value = Math.abs(bus.residual);
+
+    const circle = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+    circle.setAttribute("cx", x);
+    circle.setAttribute("cy", y);
+    circle.setAttribute("r", 24);
+    circle.setAttribute("fill", residualColor(value));
+    circle.setAttribute("stroke", "white");
+    circle.setAttribute("stroke-width", "3");
+    svg.appendChild(circle);
+
+    const title = document.createElementNS("http://www.w3.org/2000/svg", "title");
+    title.textContent = `Bus ${bus.bus}: residual ${bus.residual}`;
+    circle.appendChild(title);
+
+    const text = document.createElementNS("http://www.w3.org/2000/svg", "text");
+    text.setAttribute("x", x);
+    text.setAttribute("y", y);
+    text.setAttribute("class", "node-label");
+    text.textContent = bus.bus;
+    svg.appendChild(text);
+  });
+}
+
+function updateStatus(result) {
+  const box = document.getElementById("status");
+
+  if (result.attack_present && result.attack_detected && result.correct) {
+    box.className = "status success";
+    box.innerHTML =
+      `✓ Attack detected correctly<br>` +
+      `Actual: ${result.true_name} | Predicted: ${result.predicted_name}`;
+  } else if (result.attack_present && !result.attack_detected) {
+    box.className = "status failure";
+    box.innerHTML =
+      `✗ Attack was NOT detected<br>` +
+      `Actual: ${result.true_name} | Predicted: ${result.predicted_name}`;
+  } else if (!result.attack_present && result.attack_detected) {
+    box.className = "status failure";
+    box.innerHTML =
+      `⚠ False alarm<br>` +
+      `Actual: ${result.true_name} | Predicted: ${result.predicted_name}`;
+  } else {
+    box.className = "status success";
+    box.innerHTML =
+      `✓ Normal sample classified correctly<br>` +
+      `Actual: ${result.true_name} | Predicted: ${result.predicted_name}`;
+  }
+}
+
+function updateProbabilities(result) {
+  const container = document.getElementById("probabilities");
+  container.innerHTML = "";
+
+  Object.entries(result.probabilities).forEach(([name, probability]) => {
+    const percent = (probability * 100).toFixed(1);
+    const row = document.createElement("div");
+    row.className = "prob-row";
+    row.innerHTML = `
+      <strong>${name}</strong>
+      <div class="bar-bg"><div class="bar" style="width:${percent}%"></div></div>
+      <span>${percent}%</span>
+    `;
+    container.appendChild(row);
+  });
+}
+
+function updateTable(result) {
+  const tbody = document.getElementById("busRows");
+  tbody.innerHTML = "";
+
+  result.buses.forEach(bus => {
+    const v = Math.abs(bus.residual);
+    const level = v < LOW ? "Low" : v < HIGH ? "Elevated" : "High";
+
+    const row = document.createElement("tr");
+    row.innerHTML = `
+      <td><strong>${bus.bus}</strong></td>
+      <td>${bus.residual.toFixed(6)}</td>
+      <td>${level}</td>
+    `;
+    tbody.appendChild(row);
+  });
+
+  document.getElementById("details").textContent =
+    `Fresh test example. Residual source column: ${result.residual_column}. ` +
+    `Available cache counts: ${JSON.stringify(result.available_examples)}.`;
+}
+
+let SAMPLES = null;
+let lastIndex = -1;
+
+async function loadSample() {
+  const status = document.getElementById("status");
+  status.className = "status neutral";
+  status.textContent = "Loading example...";
+
+  try {
+    if (!SAMPLES) {
+      const response = await fetch("samples.json");
+      if (!response.ok) throw new Error("samples.json not found next to this page.");
+      SAMPLES = await response.json();
+      document.querySelectorAll("[data-mode]").forEach(btn => {
+        const none = !(SAMPLES.samples[btn.dataset.mode] || []).length;
+        btn.disabled = none;
+        if (none) btn.title = `Never occurred in ${SAMPLES.total_scanned || "the"} fresh samples`;
+      });
+    }
+
+    const pool = SAMPLES.samples[currentMode] || [];
+    if (!pool.length) {
+      throw new Error(`No '${currentMode}' example in the saved set. The model never produced one on the fresh data.`);
+    }
+
+    let index = Math.floor(Math.random() * pool.length);
+    if (pool.length > 1 && index === lastIndex) index = (index + 1) % pool.length;
+    lastIndex = index;
+
+    currentResult = {
+      ...pool[index],
+      mode: currentMode,
+      available_examples: SAMPLES.available_examples
+    };
+    drawGrid(currentResult);
+    updateStatus(currentResult);
+    updateProbabilities(currentResult);
+    updateTable(currentResult);
+  } catch (error) {
+    status.className = "status failure";
+    status.textContent = error.message;
+  }
+}
+
+document.querySelectorAll("[data-mode]").forEach(button => {
+  button.addEventListener("click", () => {
+    document.querySelectorAll("[data-mode]").forEach(b => b.classList.remove("active"));
+    button.classList.add("active");
+    currentMode = button.dataset.mode;
+    loadSample();
+  });
+});
+
+document.getElementById("newSample").addEventListener("click", loadSample);
+
+loadSample();
+</script>
+</body>
+</html>
